@@ -1,0 +1,107 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 924" width="1080" height="924" role="img" aria-labelledby="title desc">
+  <title id="title">Serverless image processing on AWS</title>
+  <desc id="desc">The client obtains a signed form and uploads to S3. SQS feeds a Lambda dispatcher. Step Functions calls a Pillow worker, stores metadata in DynamoDB, and reports results to SNS. CloudFront delivers JPEGs from private S3. A CloudWatch alarm monitors the dead-letter queue.</desc>
+  <defs>
+    <style>
+      text { font-family: 'DejaVu Sans', Arial, sans-serif; fill: #132c44; text-anchor: middle }
+      .title { font-weight: bold; font-size: 22px }
+      .detail { font-size: 17px; fill: #3c556b }
+      .label { font-weight: bold; font-size: 15px; fill: #17655f }
+      .box { fill: #fff; stroke: #bfceda; stroke-width: 1.5 }
+      .data { fill: #e2f5ef; stroke: #77b7a5; stroke-width: 1.5 }
+      .notice { fill: #fff1dc; stroke: #d6a461; stroke-width: 1.5 }
+      .flow { fill: none; stroke: #31516d; stroke-width: 2.5; marker-end: url(#tip) }
+      .alert { fill: none; stroke: #a35b23; stroke-width: 2.5; stroke-dasharray: 7 5; marker-end: url(#amber) }
+      .white { fill: white; font-size: 19px; font-weight: bold }
+    </style>
+    <marker id="tip" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0 0L7 3.5L0 7Z" fill="#31516d"/></marker>
+    <marker id="amber" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0 0L7 3.5L0 7Z" fill="#a35b23"/></marker>
+  </defs>
+  <rect width="1080" height="924" rx="18" fill="#f4f8fb"/>
+  <text x="540" y="47" class="title" style="font-size:27px">Serverless image processing on AWS</text>
+  <g class="box">
+    <rect x="56" y="80" width="270" height="82" rx="12"/>
+    <rect x="405" y="80" width="270" height="82" rx="12"/>
+    <rect x="754" y="80" width="270" height="82" rx="12"/>
+  </g>
+  <text x="191" y="115" class="title">Upload client</text>
+  <text x="191" y="142" class="detail">IAM-signed request</text>
+  <text x="540" y="115" class="title">API Gateway</text>
+  <text x="540" y="142" class="detail">POST /uploads</text>
+  <text x="889" y="115" class="title">Lambda signer</text>
+  <text x="889" y="142" class="detail">Returns a 5-minute form</text>
+  <path class="flow" d="M326 121H400"/>
+  <path class="flow" d="M754 121H680"/>
+  <path class="flow" d="M675 102H749"/>
+  <path class="flow" d="M405 140H331"/>
+  <path class="flow" d="M191 162V227"/>
+  <text class="label" x="279" y="201">Direct upload</text>
+
+  <rect x="56" y="232" width="270" height="82" rx="12" class="data"/>
+  <rect x="405" y="232" width="270" height="82" rx="12" class="box"/>
+  <rect x="754" y="232" width="270" height="82" rx="12" class="box"/>
+  <text x="191" y="267" class="title">S3 source</text>
+  <text x="191" y="294" class="detail">Versioned originals</text>
+  <text x="540" y="267" class="title">SQS queue</text>
+  <text x="540" y="294" class="detail">Object-created events</text>
+  <text x="889" y="267" class="title">Lambda dispatcher</text>
+  <text x="889" y="294" class="detail">One execution per ticket</text>
+  <path class="flow" d="M326 273H400"/>
+  <path class="flow" d="M675 273H749"/>
+  <path class="flow" d="M889 314V466"/>
+  <text class="label" x="823" y="395">Start job</text>
+  <path class="alert" d="M540 314V361"/>
+  <rect x="405" y="366" width="270" height="74" rx="12" class="notice"/>
+  <text x="540" y="397" class="title" style="font-size:19px">SQS dead-letter queue</text>
+  <text x="540" y="423" class="detail">After 5 failed receives</text>
+  <path class="alert" d="M405 403H331"/>
+  <rect x="56" y="366" width="270" height="74" rx="12" class="notice"/>
+  <text x="191" y="397" class="title" style="font-size:20px">CloudWatch alarm</text>
+  <text x="191" y="423" class="detail">Visible messages ≥ 1</text>
+  <path class="alert" d="M56 403H25V706H51"/>
+
+  <rect x="56" y="471" width="968" height="121" rx="14" fill="#163854"/>
+  <text x="540" y="504" class="white">AWS Step Functions · Standard workflow</text>
+  <g fill="#2c5675">
+    <rect x="80" y="522" width="190" height="49" rx="9"/>
+    <rect x="323" y="522" width="190" height="49" rx="9"/>
+    <rect x="566" y="522" width="190" height="49" rx="9"/>
+    <rect x="809" y="522" width="190" height="49" rx="9"/>
+  </g>
+  <g class="white">
+    <text x="175" y="554" class="white">Validate</text>
+    <text x="418" y="554" class="white">Resize</text>
+    <text x="661" y="554" class="white">Watermark</text>
+    <text x="904" y="554" class="white">Store</text>
+    <text x="296" y="554" class="white">→</text>
+    <text x="539" y="554" class="white">→</text>
+    <text x="782" y="554" class="white">→</text>
+  </g>
+  <path class="flow" d="M191 592V660"/>
+  <text class="label" x="264" y="634">Outcome</text>
+  <path class="flow" d="M889 592V660"/>
+  <text class="label" x="779" y="634">Invoke each step</text>
+  <rect x="56" y="665" width="270" height="82" rx="12" class="notice"/>
+  <rect x="405" y="665" width="270" height="82" rx="12" class="data"/>
+  <rect x="754" y="665" width="270" height="82" rx="12" class="box"/>
+  <text x="191" y="700" class="title">Amazon SNS</text>
+  <text x="191" y="727" class="detail">Results and queue alerts</text>
+  <text x="540" y="700" class="title">DynamoDB</text>
+  <text x="540" y="727" class="detail">Job status and metadata</text>
+  <text x="889" y="700" class="title">Lambda + Pillow</text>
+  <text x="889" y="727" class="detail">Reads the source version</text>
+  <path class="flow" d="M754 706H680"/>
+  <path class="flow" d="M889 747V810"/>
+  <text class="label" x="774" y="785">Stage and publish</text>
+  <rect x="754" y="815" width="270" height="82" rx="12" class="data"/>
+  <rect x="405" y="815" width="270" height="82" rx="12" class="box"/>
+  <rect x="56" y="815" width="270" height="82" rx="12" class="box"/>
+  <text x="889" y="850" class="title">S3 destination</text>
+  <text x="889" y="877" class="detail">work/ and processed/</text>
+  <text x="540" y="850" class="title">CloudFront</text>
+  <text x="540" y="877" class="detail">OAC · processed/ only</text>
+  <text x="191" y="850" class="title">Viewer</text>
+  <text x="191" y="877" class="detail">Full image and thumbnail</text>
+  <path class="flow" d="M754 856H680"/>
+  <path class="flow" d="M405 856H331"/>
+</svg>

@@ -8,7 +8,8 @@ from uuid import uuid4
 import boto3
 from botocore.config import Config
 
-MAX_UPLOAD_BYTES = 10 * 1024 * 1024
+from limits import MAX_UPLOAD_BYTES
+
 ALLOWED_TYPES = {"image/jpeg", "image/png"}
 
 
@@ -33,7 +34,12 @@ def handler(event, context):
         return reply(400, {"error": "Only JPEG and PNG uploads are accepted."})
 
     job_id = uuid4().hex
-    s3 = boto3.client("s3", config=Config(signature_version="s3v4"))
+    # S3 POST bodies cannot reliably follow redirects from the global endpoint.
+    config = Config(
+        signature_version="s3v4",
+        s3={"addressing_style": "virtual", "us_east_1_regional_endpoint": "regional"},
+    )
+    s3 = boto3.client("s3", config=config)
     presigned = s3.generate_presigned_post(
         Bucket=os.environ["SOURCE_BUCKET"],
         Key=f"uploads/{job_id}",

@@ -3,11 +3,18 @@ Transform: AWS::Serverless-2016-10-31
 Description: Event-driven image resizing and watermarking for the AWS SAA graduation project
 
 Parameters:
+  NotificationEmail:
+    Type: String
+    Default: ''
+    Description: Optional email address for job outcomes and dead-letter queue alerts.
   ProjectPrefix:
     Type: String
     Default: saa-image
     AllowedPattern: '[a-z][a-z0-9-]{1,19}[a-z0-9]'
     ConstraintDescription: Use 3 to 21 lowercase letters, digits, or hyphens, starting with a letter and ending with a letter or digit.
+
+Conditions:
+  EmailProvided: !Not [!Equals [!Ref NotificationEmail, '']]
 
 Globals:
   Function:
@@ -88,6 +95,25 @@ Resources:
                   - Name: prefix
                     Value: uploads/
 
+  SourceBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref SourceBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: RequireTLS
+            Effect: Deny
+            Principal: '*'
+            Action: s3:*
+            Resource:
+              - !GetAtt SourceBucket.Arn
+              - !Sub '${SourceBucket.Arn}/*'
+            Condition:
+              Bool:
+                aws:SecureTransport: 'false'
+                aws:PrincipalIsAWSService: 'false'
+
   OutputBucket:
     Type: AWS::S3::Bucket
     Properties:
@@ -125,7 +151,7 @@ Resources:
     Properties:
       DistributionConfig:
         Enabled: true
-        PriceClass: PriceClass_100
+        PriceClass: PriceClass_All
         Origins:
           - Id: ProcessedImages
             DomainName: !GetAtt OutputBucket.RegionalDomainName
@@ -146,6 +172,17 @@ Resources:
       PolicyDocument:
         Version: '2012-10-17'
         Statement:
+          - Sid: RequireTLS
+            Effect: Deny
+            Principal: '*'
+            Action: s3:*
+            Resource:
+              - !GetAtt OutputBucket.Arn
+              - !Sub '${OutputBucket.Arn}/*'
+            Condition:
+              Bool:
+                aws:SecureTransport: 'false'
+                aws:PrincipalIsAWSService: 'false'
           - Sid: AllowOnlyThisDistributionToReadPublishedImages
             Effect: Allow
             Principal:
@@ -172,6 +209,49 @@ Resources:
 
   JobNotifications:
     Type: AWS::SNS::Topic
+
+  AlertPermission:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref JobNotifications]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: cloudwatch.amazonaws.com
+            Action: sns:Publish
+            Resource: !Ref JobNotifications
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnEquals:
+                aws:SourceArn: !GetAtt DispatchFailureAlarm.Arn
+
+  EmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: EmailProvided
+    Properties:
+      TopicArn: !Ref JobNotifications
+      Endpoint: !Ref NotificationEmail
+      Protocol: email
+
+  DispatchFailureAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: At least one upload event exhausted its dispatch retries. Inspect the SQS dead-letter queue.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt UploadDeadLetterQueue.QueueName
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref JobNotifications]
 
   UploadApi:
     Type: AWS::Serverless::HttpApi
@@ -274,15 +354,17 @@ Resources:
             - Effect: Allow
               Action: [sqs:ReceiveMessage, sqs:DeleteMessage, sqs:GetQueueAttributes]
               Resource: !GetAtt UploadQueue.Arn
-      Events:
-        UploadMessages:
-          Type: SQS
-          Properties:
-            Queue: !GetAtt UploadQueue.Arn
-            BatchSize: 5
-            FunctionResponseTypes: [ReportBatchItemFailures]
-            ScalingConfig:
-              MaximumConcurrency: 4
+
+  # Keep the dispatcher's SQS permissions scoped to UploadQueue.
+  UploadMessages:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      FunctionName: !Ref DispatchUpload
+      EventSourceArn: !GetAtt UploadQueue.Arn
+      BatchSize: 5
+      FunctionResponseTypes: [ReportBatchItemFailures]
+      ScalingConfig:
+        MaximumConcurrency: 4
 
 Outputs:
   UploadApiUrl:

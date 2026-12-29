@@ -9,17 +9,9 @@ import boto3
 import requests
 from botocore.auth import SigV4Auth
 from botocore.awsrequest import AWSRequest
-from PIL import Image, ImageDraw
+from PIL import Image
 
-
-def make_sample():
-    image = Image.new("RGB", (800, 480), "#e9f1fb")
-    draw = ImageDraw.Draw(image)
-    draw.ellipse((190, 70, 590, 410), fill="#1d6c89")
-    draw.rectangle((370, 155, 670, 355), fill="#ffac68")
-    with io.BytesIO() as buffer:
-        image.save(buffer, format="PNG")
-        return buffer.getvalue()
+from sample import make_sample
 
 
 def get_ticket(session, api_url, content_type):
@@ -78,19 +70,32 @@ def run(args):
     if job["status"] != expected:
         raise RuntimeError(f"Expected job status {expected}; got {job['status']}.")
     if args.invalid:
-        if job.get("error") != "InvalidImage":
+        if job.get("error") != "InvalidImage" or job.get("failed_step") != "Validate":
             raise RuntimeError(f"Expected InvalidImage; got {job.get('error')}.")
         print("Corrupt upload was rejected by validation.")
         return
 
+    if job["source"] != {"width": 800, "height": 480, "format": "PNG", "bytes": len(data)}:
+        raise RuntimeError("Source metadata does not match the uploaded fixture.")
+
+    job_id = ticket["job_id"]
+    private_url = f"{outputs['DistributionUrl']}/work/{job_id}/resized/full.png"
+    if requests.get(private_url, timeout=20).status_code != 403:
+        raise RuntimeError("Expected CloudFront to deny access to staging files.")
+
     for variant, expected_size in {"full": (800, 480), "thumbnail": (320, 192)}.items():
         output = job["outputs"][variant]
-        response = requests.get(output["url"], timeout=25)
+        expected_url = f"{outputs['DistributionUrl']}/processed/{job_id}/{variant}.jpg"
+        if output["url"] != expected_url or (output["width"], output["height"]) != expected_size:
+            raise RuntimeError(f"Unexpected metadata for {variant}.")
+        response = requests.get(expected_url, timeout=25)
         response.raise_for_status()
         with Image.open(io.BytesIO(response.content)) as image:
             image.load()
             if image.format != "JPEG" or image.size != expected_size:
                 raise RuntimeError(f"Unexpected format or dimensions for {variant}.")
+            if max(image.getpixel((image.width - 2, image.height - 2))) > 110:
+                raise RuntimeError(f"Missing watermark background on {variant}.")
         print(f"{variant}: {expected_size[0]}x{expected_size[1]}  {output['url']}")
 
 

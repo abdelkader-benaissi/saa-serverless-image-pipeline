@@ -1,111 +1,131 @@
 # Serverless Image Processing Pipeline
 
-Manara AWS Solutions Architect – Associate graduation project, Project 2.
+**Manara · AWS Solutions Architect – Associate · Project 2**
 
-Upload a JPEG or PNG and receive two watermarked JPEGs: a full-resolution copy and a thumbnail that fits within 320 × 320 pixels. The pipeline records the upload time, output dimensions, and job status in DynamoDB. CloudFront serves finished images from a private S3 bucket.
+A single upload produces a watermarked full-size JPEG and a thumbnail for a gallery. The client uploads directly to Amazon S3. Processing runs asynchronously, so a burst of uploads can queue while the client continues working.
+
+| Uploaded PNG · 800 × 480 | Full JPEG · 800 × 480 | Thumbnail · 320 × 192 |
+| --- | --- | --- |
+| [![Original landscape](docs/source.png)](docs/source.png) | [![Watermarked full image](docs/full.jpg)](docs/full.jpg) | [![Watermarked thumbnail](docs/thumbnail.jpg)](docs/thumbnail.jpg) |
+
+These files came from the [offline demo](#run-locally). The AWS deployment includes a separate [end-to-end check](#verify-the-deployment).
 
 ## Solution architecture
 
-```mermaid
-flowchart LR
-    Client["Demo client"]
-    API["API Gateway<br/>POST /uploads · IAM"]
-    Ticket["Lambda<br/>Issue signed S3 upload form"]
-    Source["Private S3 source<br/>Versioned originals"]
-    Queue["Amazon SQS<br/>Upload events"]
-    DLQ["SQS dead-letter queue"]
-    Dispatch["Lambda<br/>Start one execution per ticket"]
+[![S3 upload to SQS, Lambda and Step Functions, with DynamoDB metadata, SNS alerts and CloudFront delivery](docs/architecture.svg)](docs/architecture.svg)
 
-    subgraph Workflow["Step Functions Standard"]
-        direction TB
-        Validate["Validate"] --> Resize["Resize"]
-        Resize --> Watermark["Watermark"]
-        Watermark --> Store["Publish outputs"]
-        Failure["Record a processing failure"]
-        Validate -.->|"Invalid image"| Failure
-    end
+### From upload to delivery
 
-    Worker["Lambda worker<br/>Pillow layer"]
-    Dest["Private S3 destination<br/>Staging and finished JPEGs"]
-    Catalog["DynamoDB<br/>Job status and metadata"]
-    SNS["Amazon SNS<br/>Completion or failure"]
-    CDN["Amazon CloudFront<br/>Origin access control"]
+1. **Authorize the upload.** An IAM caller signs a request to `POST /uploads` on API Gateway. A Lambda function returns a job ID and a presigned S3 POST URL with form fields. The five-minute form fixes the object key, declared media type and upload size range of 1 byte to 10 MiB.
+2. **Buffer events.** S3 publishes object-created events from `uploads/` to a standard SQS queue. Lambda polls up to five messages per batch and starts a Step Functions Standard execution per ticket. It reports individual failures so successful messages can leave the queue.
+3. **Process the image.** Step Functions invokes a Python 3.12 worker with a Pillow Lambda layer. Each task passes object references and metadata to the next step. Intermediate image bytes stay in private S3 storage.
+4. **Publish results.** The worker records job status, upload time, source version, original dimensions and output details in DynamoDB. SNS publishes the job ID and image URLs on success or the failed step and error type on failure.
+5. **Deliver the JPEGs.** CloudFront uses signed origin requests to read only the destination bucket’s `processed/` prefix. It redirects HTTP viewers to HTTPS and caches each JPEG for five minutes. **The finished URLs are public.** Use images suitable for sharing.
 
-    Client -->|"Signed API request"| API --> Ticket
-    Ticket -.->|"Returns a five-minute upload form"| Client
-    Client -->|"Direct upload"| Source
-    Source -->|"Object created"| Queue --> Dispatch --> Validate
-    Queue -->|"Retries exhausted"| DLQ
-    Workflow -->|"Invokes worker for each step"| Worker
-    Workflow -->|"Publishes job outcome"| SNS
-    Worker -->|"Reads original version"| Source
-    Worker -->|"Stages and publishes"| Dest
-    Worker -->|"Writes status and dimensions"| Catalog
-    CDN -->|"Reads processed/ only"| Dest
-    Client -->|"Fetches finished JPEGs"| CDN
+| Workflow step | Work performed | Result |
+| --- | --- | --- |
+| Validate | Read the exact source version, check and decode a single-frame JPEG or PNG | Source metadata and a `PROCESSING` record |
+| Resize | Apply EXIF orientation, flatten transparency onto white and keep the original aspect ratio | Full image and a thumbnail bounded by 320 × 320 in `work/` |
+| Watermark | Scale the mark to each image and encode JPEGs without the original EXIF data | Two staged JPEGs and their dimensions |
+| Store | Copy both JPEGs to `processed/<job_id>/` and save their URLs | `COMPLETE` record followed by an SNS notification |
+
+The image must fit within 16 million pixels and 16,384 pixels on either side. Small originals retain their dimensions. The API accepts `image/png` and `image/jpeg`. The worker validates the actual file before publishing it.
+
+## Run locally
+
+From the repository root, use Python 3.12 and a POSIX shell. The demo draws a small landscape and runs the same Pillow transformations used by the Lambda worker. It writes the original, full image and thumbnail to `demo-output/`. The tests use in-memory AWS substitutes and synthetic signing credentials.
+
+```bash
+python3.12 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r layer/requirements.txt boto3 requests
+PYTHONPATH=src python scripts/demo.py
+PYTHONPATH=src python -m unittest discover -s tests -v
 ```
 
-### How a job runs
-
-1. An IAM-authorized caller sends `{"content_type":"image/png"}` or `{"content_type":"image/jpeg"}` to `POST /uploads`. The API returns a generated job ID and a five-minute S3 POST form scoped to one object key and a 10 MiB upload limit.
-2. The client sends the file directly to the private versioned source bucket. S3 publishes an object-created event to SQS. The dispatcher starts a Standard Step Functions execution named after the job ID and passes the exact S3 version ID. A repeated notification keeps the first accepted execution for that ticket.
-3. The workflow validates the image, resizes a copy for the thumbnail, applies a watermark to both outputs, and publishes the final JPEGs. Only object references and metadata pass between steps. The worker converts transparency to white and omits source EXIF metadata from the outputs. The limit is 16 megapixels, and uploads must contain one frame.
-4. The worker writes the final job record to DynamoDB. On a processing error, Step Functions records a failed job and publishes a failure notification to SNS. On success, it publishes a completion notification. Subscribe to the topic separately if you want email delivery.
-5. CloudFront fetches finished objects through origin access control. The bucket policy grants that distribution read access only to the `processed/` prefix. **Anyone who has a finished image URL can view it. Use images suitable for public sharing.**
-
-### Resilience and storage
-
-- **Queue handling.** SQS buffers upload bursts. Lambda reports individual failed messages, and messages that exceed five receives go to the dead-letter queue. The queue protects event dispatch. Step Functions handles failures after dispatch.
-- **Repeatable execution.** One upload ticket maps to one workflow name. A reused upload form can create more source versions, but only the first event accepted by Step Functions is processed. Step retries write to the same staging and output keys.
-- **Retention.** S3 expires current source uploads after seven days and noncurrent versions after seven additional days. Intermediate objects expire after one day. Finished images expire after 30 days, and DynamoDB uses a 30-day TTL for job records.
-- **Permissions.** The API uses IAM authorization and route throttling. S3 blocks public access on both buckets, and the queue accepts events from the designated source bucket and AWS account. Lambda permissions are scoped to the resources each function uses.
+The tests cover upload policy constraints, partial SQS retries, duplicate deliveries, image validation, EXIF rotation, transparency, watermarking, metadata, and failure routing. The [test suite](tests/test_pipeline.py) follows the task order defined in the [state machine](workflow.asl.json).
 
 ## Deploy to AWS
 
-You need an AWS account, AWS CLI credentials with permission to deploy the stack, the AWS SAM CLI, Docker, and Python 3.12. These resources can incur AWS charges. Use a sandbox account and remove the stack when you finish.
+Use an AWS sandbox account, AWS CLI credentials, the AWS SAM CLI and Docker. Run these commands from the project root. The example uses Ireland and creates resources that can incur charges.
 
 ```bash
-sam validate --lint
+sam validate --lint --region eu-west-1
 sam build --use-container
 sam deploy --stack-name saa-image-pipeline --region eu-west-1 \
   --resolve-s3 --capabilities CAPABILITY_IAM
 ```
 
-The default prefix works for one deployment per account and Region. For a second stack in the same account and Region, add `--parameter-overrides ProjectPrefix=saa-image-demo2`. After creating the stack, allow the S3 versioning configuration to propagate before uploading your first file. CloudFront initially needs time to deploy as well.
+For email notifications, add `--parameter-overrides NotificationEmail=you@example.com` to the deploy command with your own address, then confirm the SNS subscription. With the default settings the topic publishes without an email subscriber. For a second stack in the same account and Region, use a distinct stack name and supply a unique `ProjectPrefix` in the same parameter list.
 
-## Run the demo
+Allow up to 15 minutes for versioning on a new source bucket to propagate before the first upload. Wait for the CloudFront distribution to finish deploying.
 
-The smoke script creates an original sample image in memory, checks that the upload API requires IAM authorization, uploads the sample with a signed form, polls DynamoDB, and checks both JPEGs over CloudFront. Run the second command to check rejection of invalid file contents.
+### Upload contract
+
+Send a SigV4-signed request with the body `{"content_type":"image/png"}` to the stack’s `UploadApiUrl`. The API responds with HTTP 201 and three values.
+
+| Response field | Client action |
+| --- | --- |
+| `job_id` | Use this value as the DynamoDB partition key and the Step Functions execution name. |
+| `upload.url` | Send a multipart POST directly to this regional S3 URL. |
+| `upload.fields` | Include every returned field unchanged, followed by the binary `file` field last. |
+
+Treat the signed fields as temporary credentials. A successful S3 POST acknowledges receipt. Wait for `COMPLETE` before fetching the two CloudFront URLs. The [smoke script](scripts/smoke.py) implements this contract.
+
+### Verify the deployment
+
+Use the virtual environment from the local setup. The caller needs `cloudformation:DescribeStacks` on this stack, `execute-api:Invoke` on the upload route and `dynamodb:GetItem` on the job table. Pass `--profile` or `--stack` to override the defaults.
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install boto3 requests -r layer/requirements.txt
 python scripts/smoke.py --region eu-west-1
 python scripts/smoke.py --region eu-west-1 --invalid
 ```
 
-Pass `--stack` or `--profile` if needed. The demo caller needs `cloudformation:DescribeStacks` on this stack, `execute-api:Invoke` on its `POST /uploads` route, and `dynamodb:GetItem` on its job table. Deployment permissions are separate.
+| Check | Expected result |
+| --- | --- |
+| Unsigned ticket request | API Gateway returns 401 or 403. |
+| Valid sample | DynamoDB reports `COMPLETE` and both watermarked JPEGs load through CloudFront with the dimensions shown above. |
+| Staged image requested through CloudFront | The origin denies access with HTTP 403. |
+| Invalid sample | DynamoDB reports `FAILED` with `InvalidImage` at Validate. This deliberately produces a failed workflow execution. |
 
-The successful run prints a full-size 800 × 480 JPEG URL and a 320 × 192 thumbnail URL. To receive job notifications, use the `NotificationTopicArn` stack output to subscribe an address in the SNS console and confirm the subscription. To investigate a failed job, open the execution named with its job ID in Step Functions.
+## Reliability and operations
 
-## Clean up
+- **Repeated notifications.** One ticket has one execution name. If the upload form is reused, the first event accepted for that ticket pins a specific S3 version. Later events for that ticket cannot replace the input to an active job. Use a new ticket for a new attempt.
+- **Dispatch failures.** The queue visibility timeout is 180 seconds. After five failed receives, SQS moves the event to the dead-letter queue. A CloudWatch alarm sends an SNS alert when the queue becomes nonempty. Inspect the event and dispatcher logs, fix the cause, then redrive valid messages while their source versions still exist.
+- **Processing failures.** The workflow retries selected service and network errors with backoff. It records the failing stage and attempts to notify SNS even if the failure record cannot be written. A failed store can leave an individual JPEG in S3. The job record is the completion signal for the pair.
+- **Troubleshooting.** Look up the execution using the job ID under the stack’s `WorkflowArn`. If there is no execution, check the queue, the dispatcher log and `DeadLetterQueueUrl`. If a job is complete but an email is missing, check the SNS subscription and the NotifySuccess state.
+- **Access control.** Both buckets block public access and enforce TLS for client requests. S3 events are restricted to the source bucket and account. Separate roles handle signing, dispatch and processing. The dispatcher can consume only the upload queue and start only this state machine.
 
-In the S3 console, empty the two buckets identified by the `SourceBucketName` and `OutputBucketName` stack outputs. Emptying the source bucket must remove all object versions and delete markers. Then run:
+### Retention and cost
+
+| Resource | Retention policy |
+| --- | --- |
+| Versioned S3 source | Current uploads expire after 7 days. Noncurrent versions expire 7 days after becoming noncurrent. |
+| S3 destination | Intermediate files expire after 1 day and published images after 30 days. |
+| DynamoDB | Job records use a 30-day TTL. Expired records can remain visible until asynchronous deletion. |
+| SQS dead-letter queue | 14-day retention, measured from the original enqueue time for this standard queue. |
+
+The pipeline uses on-demand DynamoDB capacity. Larger images increase worker duration and S3 staging traffic. Each workflow incurs state transitions, and CloudFront requests and data transfer depend on viewer traffic. The alarm and logs can also incur charges.
+
+### Clean up
+
+After jobs finish, use the S3 console to empty the two project buckets named by the `SourceBucketName` and `OutputBucketName` stack outputs. Include every source version and delete marker. Then run the following command.
 
 ```bash
 sam delete --stack-name saa-image-pipeline --region eu-west-1
 ```
 
-CloudFront deletion can take several minutes. Check CloudWatch Logs for any Lambda log groups that remain, and remove the demo log groups if you no longer need them.
+CloudFront deletion can take several minutes. Check CloudWatch Logs for remaining demo log groups and remove them when you no longer need the logs.
 
-## Repository map
+## Implementation
 
-| File | Purpose |
+| Component | Files |
 | --- | --- |
-| [template.yaml](template.yaml) | AWS SAM infrastructure and IAM permissions |
-| [workflow.asl.json](workflow.asl.json) | Step Functions workflow, retries, and failure handling |
-| [src/upload.py](src/upload.py) | Signed upload endpoint |
-| [src/dispatch.py](src/dispatch.py) | SQS event routing and duplicate handling |
-| [src/processor.py](src/processor.py) | Image processing, publishing, and DynamoDB job records |
-| [scripts/smoke.py](scripts/smoke.py) | Repeatable AWS success and failure smoke checks |
+| Infrastructure, permissions and workflow | [SAM template](template.yaml) · [State machine](workflow.asl.json) |
+| Upload and dispatch | [Ticket signer](src/upload.py) · [Queue consumer](src/dispatch.py) |
+| Processing | [Worker](src/processor.py) · [Image functions](src/imaging.py) · [Pillow layer](layer/requirements.txt) |
+| Verification | [Offline demo](scripts/demo.py) · [Tests](tests/test_pipeline.py) · [AWS smoke checks](scripts/smoke.py) |
+
+### AWS references
+
+[Presigned POST forms](https://boto3.amazonaws.com/v1/documentation/api/latest/reference/services/s3/client/generate_presigned_post.html) · [SQS partial batch responses](https://docs.aws.amazon.com/lambda/latest/dg/services-sqs-errorhandling.html) · [Step Functions execution names](https://docs.aws.amazon.com/step-functions/latest/apireference/API_StartExecution.html) · [CloudFront origin access control](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/private-content-restricting-access-to-s3.html)
