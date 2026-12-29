@@ -1,0 +1,303 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Event-driven image resizing and watermarking for the AWS SAA graduation project
+
+Parameters:
+  ProjectPrefix:
+    Type: String
+    Default: saa-image
+    AllowedPattern: '[a-z][a-z0-9-]{1,19}[a-z0-9]'
+    ConstraintDescription: Use 3 to 21 lowercase letters, digits, or hyphens, starting with a letter and ending with a letter or digit.
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Timeout: 20
+    MemorySize: 256
+    CodeUri: src/
+
+Resources:
+  UploadDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      SqsManagedSseEnabled: true
+      MessageRetentionPeriod: 1209600
+
+  UploadQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      SqsManagedSseEnabled: true
+      VisibilityTimeout: 180
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt UploadDeadLetterQueue.Arn
+        maxReceiveCount: 5
+
+  UploadQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues: [!Ref UploadQueue]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: s3.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt UploadQueue.Arn
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnEquals:
+                aws:SourceArn: !Sub 'arn:${AWS::Partition}:s3:::${AWS::AccountId}-${AWS::Region}-${ProjectPrefix}-source'
+
+  SourceBucket:
+    Type: AWS::S3::Bucket
+    DependsOn: UploadQueuePolicy
+    Properties:
+      BucketName: !Sub '${AWS::AccountId}-${AWS::Region}-${ProjectPrefix}-source'
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireUploads
+            Status: Enabled
+            Prefix: uploads/
+            ExpirationInDays: 7
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 7
+          - Id: RemoveExpiredUploadMarkers
+            Status: Enabled
+            Prefix: uploads/
+            ExpiredObjectDeleteMarker: true
+      NotificationConfiguration:
+        QueueConfigurations:
+          - Event: s3:ObjectCreated:*
+            Queue: !GetAtt UploadQueue.Arn
+            Filter:
+              S3Key:
+                Rules:
+                  - Name: prefix
+                    Value: uploads/
+
+  OutputBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireIntermediateFiles
+            Status: Enabled
+            Prefix: work/
+            ExpirationInDays: 1
+          - Id: ExpirePublishedImages
+            Status: Enabled
+            Prefix: processed/
+            ExpirationInDays: 30
+
+  OutputOriginAccess:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub '${AWS::AccountId}-${AWS::Region}-${ProjectPrefix}'
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  Distribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        PriceClass: PriceClass_100
+        Origins:
+          - Id: ProcessedImages
+            DomainName: !GetAtt OutputBucket.RegionalDomainName
+            OriginAccessControlId: !GetAtt OutputOriginAccess.Id
+            S3OriginConfig:
+              OriginAccessIdentity: ''
+        DefaultCacheBehavior:
+          TargetOriginId: ProcessedImages
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD]
+          CachedMethods: [GET, HEAD]
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+
+  OutputBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref OutputBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowOnlyThisDistributionToReadPublishedImages
+            Effect: Allow
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action: s3:GetObject
+            Resource: !Sub '${OutputBucket.Arn}/processed/*'
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub 'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${Distribution}'
+
+  JobTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: job_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: job_id
+          KeyType: HASH
+      TimeToLiveSpecification:
+        AttributeName: expires_at
+        Enabled: true
+
+  JobNotifications:
+    Type: AWS::SNS::Topic
+
+  UploadApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: '$default'
+      Auth:
+        EnableIamAuthorizer: true
+        DefaultAuthorizer: AWS_IAM
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 5
+        ThrottlingRateLimit: 2
+
+  UploadTicket:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: upload.handler
+      Environment:
+        Variables:
+          SOURCE_BUCKET: !Ref SourceBucket
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: s3:PutObject
+              Resource: !Sub '${SourceBucket.Arn}/uploads/*'
+      Events:
+        RequestUpload:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref UploadApi
+            Method: POST
+            Path: /uploads
+
+  PillowLayer:
+    Type: AWS::Serverless::LayerVersion
+    Properties:
+      ContentUri: layer/
+      CompatibleRuntimes: [python3.12]
+      CompatibleArchitectures: [x86_64]
+    Metadata:
+      BuildMethod: python3.12
+      BuildArchitecture: x86_64
+
+  ProcessImage:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: processor.handler
+      MemorySize: 1536
+      Timeout: 60
+      Layers: [!Ref PillowLayer]
+      Environment:
+        Variables:
+          SOURCE_BUCKET: !Ref SourceBucket
+          OUTPUT_BUCKET: !Ref OutputBucket
+          JOB_TABLE: !Ref JobTable
+          CLOUDFRONT_URL: !Sub 'https://${Distribution.DomainName}'
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: s3:GetObjectVersion
+              Resource: !Sub '${SourceBucket.Arn}/uploads/*'
+            - Effect: Allow
+              Action: [s3:GetObject, s3:PutObject]
+              Resource: !Sub '${OutputBucket.Arn}/work/*'
+            - Effect: Allow
+              Action: s3:PutObject
+              Resource: !Sub '${OutputBucket.Arn}/processed/*'
+            - Effect: Allow
+              Action: dynamodb:PutItem
+              Resource: !GetAtt JobTable.Arn
+
+  ImageWorkflow:
+    Type: AWS::Serverless::StateMachine
+    Properties:
+      Type: STANDARD
+      DefinitionUri: workflow.asl.json
+      DefinitionSubstitutions:
+        WorkerArn: !GetAtt ProcessImage.Arn
+        TopicArn: !Ref JobNotifications
+        LambdaInvoke: !Sub 'arn:${AWS::Partition}:states:::lambda:invoke'
+        SnsPublish: !Sub 'arn:${AWS::Partition}:states:::sns:publish'
+      Policies:
+        - LambdaInvokePolicy:
+            FunctionName: !Ref ProcessImage
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt JobNotifications.TopicName
+
+  DispatchUpload:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: dispatch.handler
+      Environment:
+        Variables:
+          SOURCE_BUCKET: !Ref SourceBucket
+          WORKFLOW_ARN: !Ref ImageWorkflow
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: states:StartExecution
+              Resource: !Ref ImageWorkflow
+            - Effect: Allow
+              Action: [sqs:ReceiveMessage, sqs:DeleteMessage, sqs:GetQueueAttributes]
+              Resource: !GetAtt UploadQueue.Arn
+      Events:
+        UploadMessages:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt UploadQueue.Arn
+            BatchSize: 5
+            FunctionResponseTypes: [ReportBatchItemFailures]
+            ScalingConfig:
+              MaximumConcurrency: 4
+
+Outputs:
+  UploadApiUrl:
+    Value: !Sub 'https://${UploadApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}/uploads'
+  SourceBucketName:
+    Value: !Ref SourceBucket
+  OutputBucketName:
+    Value: !Ref OutputBucket
+  DistributionUrl:
+    Value: !Sub 'https://${Distribution.DomainName}'
+  JobTableName:
+    Value: !Ref JobTable
+  NotificationTopicArn:
+    Value: !Ref JobNotifications
+  DeadLetterQueueUrl:
+    Value: !Ref UploadDeadLetterQueue
+  WorkflowArn:
+    Value: !Ref ImageWorkflow
